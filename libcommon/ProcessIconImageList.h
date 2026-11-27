@@ -19,11 +19,20 @@ class ProcessIconImageList
 	std::mutex mutexMaps;
 	std::map<const int, int> mapImgIdxToRefCount;
 	std::map<const ATL::CString, int> mapFilenameToImgIdx;
+	// optional: return false for a file the caller doesn't want opened; it gets the failsafe icon and stays tracked like
+	// any other. NULL (the default) opens every file
+	typedef bool (*PFN_MAY_READ_FILE)(const WCHAR* pwszFilename);
+	PFN_MAY_READ_FILE pfnMayReadFile = NULL;
 
 	HICON GetIconForFilename(const WCHAR* pwszFilename)
 	{
 		if (!pwszFilename || !pwszFilename[0])
 		{
+			return NULL;
+		}
+		if (pfnMayReadFile && !pfnMayReadFile(pwszFilename))
+		{
+			ICON_DEBUG_PRINT(L"Not reading an icon from %s (filter)", pwszFilename);
 			return NULL;
 		}
 		ICON_DEBUG_PRINT(L"Extracting icon for %s", pwszFilename);
@@ -43,8 +52,10 @@ class ProcessIconImageList
 		return ExtractAssociatedIcon(GetModuleHandle(nullptr), wszBuffer, &wIndex);
 	}
 public:
-	ProcessIconImageList(const HICON hSuppliedFailsafeIcon = NULL)
+	ProcessIconImageList(const HICON hSuppliedFailsafeIcon = NULL, const PFN_MAY_READ_FILE pfnSuppliedMayReadFile = NULL)
 	{
+		// the failsafe icon below comes from our own system folder, before the filter applies
+		pfnMayReadFile = NULL;
 		// create imagelist and init with failsafe icon, for when an app icon is not avail
 		hImageList = ImageList_Create(16, 16, ILC_COLOR32, 1, _Imagelist_MaxSize);
 		_ASSERT(hImageList);
@@ -77,6 +88,7 @@ public:
 		{
 			DestroyIcon(hSelectedFailsafeIcon);
 		}
+		pfnMayReadFile = pfnSuppliedMayReadFile;
 	}
 	~ProcessIconImageList()
 	{
