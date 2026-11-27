@@ -41,7 +41,9 @@ public:
 		lock_guard<mutex> lock(mutexBookmark);
 
 		LOG_DEBUG_PRINT(L"ReadSourceToEOF at index %d", positionBookmark);
-		HANDLE hFile = CreateFile(sourceFilePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, NULL);
+		// share writes and deletes too: a reader must never stop the program that writes the file, or a rename of it, from
+		// opening it
+		HANDLE hFile = CreateFile(sourceFilePath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, NULL);
 		if (hFile == INVALID_HANDLE_VALUE)
 		{
 			LOG_DEBUG_PRINT(L"ERROR opening %s", sourceFilePath.c_str());
