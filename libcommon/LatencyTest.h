@@ -17,6 +17,10 @@
 // kernel readying the thread (its ReadyThread event) to the thread running (QPC right after the wait returns). That leaves
 // out timer granularity, which a due-time comparison would measure instead, and needs no change to the system timer.
 //
+// Thread activity (optional, Start's bThreadActivity): context switch, process and thread events feed ThreadActivity's
+// tracker, which counts each thread's time on each processor (ISR/DPC time on their own rows). Names come from the
+// events and a SystemProcessInformation list; no process or thread is opened for them.
+//
 // Nothing runs until Start(); Stop() ends the session and threads and keeps the results, so Start() resumes.
 
 #include <windows.h>
@@ -35,6 +39,7 @@
 #include <set>
 #include <algorithm>
 #include <cwctype>
+#include "ThreadActivity.h"
 
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "version.lib")
@@ -74,6 +79,7 @@ namespace LatencyTest
 	constexpr GUID PerfInfoGuid = { 0xce1dbfb4, 0x137e, 0x4da6, { 0x87, 0xb0, 0x3f, 0x59, 0xaa, 0x10, 0x2c, 0xbc } };
 	constexpr GUID ThreadGuid = { 0x3d6fa8d1, 0xfe05, 0x11d0, { 0x9d, 0xda, 0x00, 0xc0, 0x4f, 0xd7, 0xba, 0x7c } };
 	constexpr GUID PageFaultGuid = { 0x3d6fa8d3, 0xfe05, 0x11d0, { 0x9d, 0xda, 0x00, 0xc0, 0x4f, 0xd7, 0xba, 0x7c } };
+	constexpr GUID ProcessGuid = { 0x3d6fa8d0, 0xfe05, 0x11d0, { 0x9d, 0xda, 0x00, 0xc0, 0x4f, 0xd7, 0xba, 0x7c } };
 	constexpr GUID SystemTraceGuid = { 0x9e814aad, 0x3204, 0x11d2, { 0x9a, 0x82, 0x00, 0x60, 0x08, 0xa8, 0x69, 0x39 } };
 	constexpr GUID PrivateSessionGuid = { 0x6a3c1f52, 0x8d0e, 0x4b8f, { 0x9c, 0x21, 0x5e, 0x4f, 0x77, 0x0b, 0x2d, 0x93 } };
 
@@ -85,8 +91,11 @@ namespace LatencyTest
 	constexpr UCHAR OpcodeIsrMsi = 50;
 	// PageFault opcode
 	constexpr UCHAR OpcodeHardFault = 32;
-	// Thread opcode
+	// Thread opcodes
 	constexpr UCHAR OpcodeReadyThread = 50;
+	constexpr UCHAR OpcodeCSwitch = 36;
+	constexpr UCHAR OpcodeThreadStart = 1;		// also Process Start
+	constexpr UCHAR OpcodeThreadDCStart = 3;	// rundown at session start; also Process DCStart
 
 	enum Verdict { VerdictUnknown, VerdictGood, VerdictWarning, VerdictBad };
 
@@ -229,6 +238,7 @@ namespace LatencyTest
 		ULONGLONG nElapsedTicks = 0;	// time spent running (paused time excluded)
 		bool bRunning = false;
 		bool bHardFaults = false;
+		bool bThreadActivity = false;		// the session records thread activity (Monitor::GetThreadActivity)
 		bool bHighResolutionTimer = false;	// false: the wake thread samples once per system timer tick (before Windows 10 1803)
 		bool bKernelLogger = false;			// Windows 7 path
 		ULONGLONG nEventsLost = 0;
@@ -608,6 +618,7 @@ namespace LatencyTest
 			m_nWakeWarningTicks = WarningWakeUs * m_nFrequency / 1000000;
 			m_nWakeBadTicks = BadWakeUs * m_nFrequency / 1000000;
 			m_bWindows8 = IsWindows8OrLater();
+			m_tracker.SetFrequency(m_nFrequency);
 		}
 
 		~Monitor()
@@ -628,8 +639,9 @@ namespace LatencyTest
 			return m_dwLastError;
 		}
 
-		// starts (or resumes) the session, consumer and timer wake threads
-		StartResult Start(const bool bHardFaults)
+		// starts (or resumes) the session, consumer and timer wake threads; bThreadActivity adds context switch tracing
+		// (GetThreadActivity)
+		StartResult Start(const bool bHardFaults, const bool bThreadActivity = false)
 		{
 			if (m_bRunning)
 			{
@@ -638,20 +650,30 @@ namespace LatencyTest
 			EnablePrivilege(SE_DEBUG_NAME);	// kernel module addresses are hidden without it on Windows 11 24H2+
 			EnablePrivilege(SE_SYSTEM_PROFILE_NAME);
 			RefreshModules(true);
+			if (bThreadActivity)
+			{
+				// the threads that exist now; the session's start and rundown events add the rest
+				SeedThreads();
+			}
 
-			const StartResult result = StartSession(bHardFaults);
+			const StartResult result = StartSession(bHardFaults, bThreadActivity);
 			if (StartOK != result)
 			{
 				return result;
 			}
 
 			m_bHardFaults = bHardFaults;
+			m_bThreadActivity = bThreadActivity;
 			m_hStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 			LARGE_INTEGER li;
 			QueryPerformanceCounter(&li);
 			{
 				SRWLockExclusive lock(m_lock);
 				m_nRunStart = static_cast<ULONGLONG>(li.QuadPart);
+				if (bThreadActivity)
+				{
+					m_tracker.Enable(m_nElapsedBefore);
+				}
 			}
 			m_bRunning = true;
 			m_hConsumerThread = CreateThread(nullptr, 0, &Monitor::ConsumerThread, this, 0, nullptr);
@@ -709,6 +731,8 @@ namespace LatencyTest
 				QueryPerformanceCounter(&li);
 				SRWLockExclusive lock(m_lock);
 				MatchWakes(~0ULL);	// before the elapsed time moves on, so the history buckets line up
+				// the threads still on their processors count up to the last event (the session has stopped)
+				m_tracker.Disable(m_tracker.GetLatest());
 				m_nElapsedBefore += static_cast<ULONGLONG>(li.QuadPart) - m_nRunStart;
 				m_nRunStart = 0;
 				m_setReady.clear();
@@ -759,6 +783,15 @@ namespace LatencyTest
 			{
 				m_nRunStart = static_cast<ULONGLONG>(li.QuadPart);
 			}
+			m_tracker.Clear(0);	// the elapsed time starts over at 0
+		}
+
+		// thread activity on one processor (nProcessor, a system-wide processor index) or on all of them (-1), over the last
+		// nSeconds of the recording (0: all of it), busiest first, at most nMaxRows threads. Empty without bThreadActivity.
+		ThreadActivity::QueryResult GetThreadActivity(const int nProcessor, const unsigned nSeconds, const size_t nMaxRows)
+		{
+			SRWLockShared lock(m_lock);
+			return m_tracker.Query(nProcessor, nSeconds, nMaxRows);
 		}
 
 		void GetSnapshot(Snapshot& snapshot)
@@ -775,6 +808,7 @@ namespace LatencyTest
 			snapshot.nElapsedTicks = m_nElapsedBefore + (m_bRunning && m_nRunStart ? static_cast<ULONGLONG>(li.QuadPart) - m_nRunStart : 0);
 			snapshot.bRunning = m_bRunning;
 			snapshot.bHardFaults = m_bHardFaults;
+			snapshot.bThreadActivity = m_bThreadActivity;
 			snapshot.bHighResolutionTimer = m_bHighResolutionTimer;
 			snapshot.bKernelLogger = !m_bWindows8;
 			snapshot.nEventsLost = m_nEventsLostBefore + (m_nEventsLostCurrent - m_nEventsLostBase);
@@ -858,7 +892,7 @@ namespace LatencyTest
 			return m_bWindows8 ? SessionName : KERNEL_LOGGER_NAMEW;
 		}
 
-		StartResult StartSession(const bool bHardFaults)
+		StartResult StartSession(const bool bHardFaults, const bool bThreadActivity)
 		{
 			PropertiesBuffer buffer = MakeProperties();
 			auto* p = buffer.Get();
@@ -870,7 +904,13 @@ namespace LatencyTest
 			p->MinimumBuffers = 32;
 			p->MaximumBuffers = 128;
 			p->FlushTimer = 1;
-			p->EnableFlags = EVENT_TRACE_FLAG_INTERRUPT | EVENT_TRACE_FLAG_DPC | EVENT_TRACE_FLAG_DISPATCHER | (bHardFaults ? EVENT_TRACE_FLAG_MEMORY_HARD_FAULTS : 0);
+			p->EnableFlags = EVENT_TRACE_FLAG_INTERRUPT | EVENT_TRACE_FLAG_DPC | EVENT_TRACE_FLAG_DISPATCHER | (bHardFaults ? EVENT_TRACE_FLAG_MEMORY_HARD_FAULTS : 0)
+				| (bThreadActivity ? EVENT_TRACE_FLAG_CSWITCH | EVENT_TRACE_FLAG_PROCESS | EVENT_TRACE_FLAG_THREAD : 0);
+			if (bThreadActivity)
+			{
+				// a context switch event per switch: busy many-core PCs make hundreds of thousands a second
+				p->MaximumBuffers = 512;
+			}
 
 			if (m_bWindows8)
 			{
@@ -1064,6 +1104,43 @@ namespace LatencyTest
 				memcpy(&nThreadId, static_cast<const BYTE*>(pEvent->UserData) + nOffset, sizeof(nThreadId));
 				OnHardFault(nThreadId);
 			}
+			else if (m_bThreadActivity && IsEqualGUID(pEvent->EventHeader.ProviderId, ThreadGuid) && OpcodeCSwitch == nOpcode)
+			{
+				// NewThreadId (4 bytes), OldThreadId (4 bytes) lead the CSwitch class
+				if (pEvent->UserDataLength < 8)
+				{
+					return;
+				}
+				ULONG nNewThreadId;
+				memcpy(&nNewThreadId, pEvent->UserData, sizeof(nNewThreadId));
+				OnContextSwitch(GetProcessorIndex(pEvent), static_cast<ULONGLONG>(pEvent->EventHeader.TimeStamp.QuadPart), nNewThreadId);
+			}
+			else if (m_bThreadActivity && IsEqualGUID(pEvent->EventHeader.ProviderId, ThreadGuid)
+				&& (OpcodeThreadStart == nOpcode || OpcodeThreadDCStart == nOpcode))
+			{
+				// version 1 and later: ProcessId (4 bytes), TThreadId (4 bytes)
+				if (pEvent->EventHeader.EventDescriptor.Version < 1 || pEvent->UserDataLength < 8)
+				{
+					return;
+				}
+				ULONG nProcessId, nThreadId;
+				memcpy(&nProcessId, pEvent->UserData, sizeof(nProcessId));
+				memcpy(&nThreadId, static_cast<const BYTE*>(pEvent->UserData) + 4, sizeof(nThreadId));
+				SRWLockExclusive lock(m_lock);
+				m_tracker.OnThread(nProcessId, nThreadId);
+			}
+			else if (m_bThreadActivity && IsEqualGUID(pEvent->EventHeader.ProviderId, ProcessGuid)
+				&& (OpcodeThreadStart == nOpcode || OpcodeThreadDCStart == nOpcode))
+			{
+				DWORD dwProcessId = 0;
+				std::wstring strName;
+				if (ThreadActivity::ParseProcessEvent(static_cast<const BYTE*>(pEvent->UserData), pEvent->UserDataLength, GetPointerSize(pEvent),
+					pEvent->EventHeader.EventDescriptor.Version, dwProcessId, strName))
+				{
+					SRWLockExclusive lock(m_lock);
+					m_tracker.OnProcess(dwProcessId, strName);
+				}
+			}
 			else if (IsEqualGUID(pEvent->EventHeader.ProviderId, ThreadGuid) && OpcodeReadyThread == nOpcode)
 			{
 				// TThreadId (4 bytes) leads the ReadyThread class
@@ -1247,6 +1324,11 @@ namespace LatencyTest
 				{
 					m_nUnattributed++;
 				}
+				ULONGLONG nElapsed = 0;
+				if (m_tracker.IsEnabled() && GetElapsed(nTime, nElapsed))
+				{
+					m_tracker.OnInterrupt(nProcessor, nElapsed, nTicks, bIsr);
+				}
 				AddSpike(m_vExecutionSpikes, nTicks, nTime, nProcessor, bIsr ? SpikeIsr : SpikeDpc, bUnknown ? nullptr : &module);
 				if (SecondBucket* pBucket = GetBucket(nTime))
 				{
@@ -1268,6 +1350,65 @@ namespace LatencyTest
 			{
 				// a driver loaded after the last refresh; the next events from it are attributed
 				RefreshModules(false);
+			}
+		}
+
+		// a QPC event time as elapsed ticks of the recording; false if it is from before the current run. Call with the lock held.
+		bool GetElapsed(const ULONGLONG nTime, ULONGLONG& nElapsed) const
+		{
+			if (!m_nRunStart || nTime < m_nRunStart)
+			{
+				return false;
+			}
+			nElapsed = m_nElapsedBefore + (nTime - m_nRunStart);
+			return true;
+		}
+
+		void OnContextSwitch(const USHORT nProcessor, const ULONGLONG nTime, const DWORD dwNewThreadId)
+		{
+			bool bSeed = false;
+			{
+				SRWLockExclusive lock(m_lock);
+				// a thread that started before the session and was missed by the rundown and the seed list: read the list again
+				// (at most every 2 seconds), then count it
+				if (!m_tracker.IsThreadKnown(dwNewThreadId) && GetTickCount64() - m_nLastSeed >= 2000)
+				{
+					bSeed = true;
+				}
+				else
+				{
+					ULONGLONG nElapsed = 0;
+					if (GetElapsed(nTime, nElapsed))
+					{
+						m_tracker.OnSwitch(nProcessor, nElapsed, dwNewThreadId);
+					}
+					return;
+				}
+			}
+			SeedThreads();
+			SRWLockExclusive lock(m_lock);
+			ULONGLONG nElapsed = 0;
+			if (GetElapsed(nTime, nElapsed))
+			{
+				m_tracker.OnSwitch(nProcessor, nElapsed, dwNewThreadId);
+			}
+		}
+
+		// the processes and threads that exist now (SystemProcessInformation: no process or thread is opened)
+		void SeedThreads()
+		{
+			std::vector<std::pair<DWORD, DWORD>> vThreads;
+			std::vector<std::pair<DWORD, std::wstring>> vProcesses;
+			ThreadActivity::ReadSystemThreads(vThreads, vProcesses);
+			SRWLockExclusive lock(m_lock);
+			m_nLastSeed = GetTickCount64();
+			for (const auto& process : vProcesses)
+			{
+				m_tracker.OnProcess(process.first, process.second);
+			}
+			for (const auto& thread : vThreads)
+			{
+				m_tracker.OnThread(thread.first, thread.second);
 			}
 		}
 
@@ -1450,6 +1591,7 @@ namespace LatencyTest
 		bool m_bWindows8 = true;
 		volatile bool m_bRunning = false;
 		bool m_bHardFaults = false;
+		volatile bool m_bThreadActivity = false;	// the session records context switches (set before the consumer starts)
 		volatile bool m_bHighResolutionTimer = true;
 		volatile DWORD m_dwTimerThreadId = 0;
 		DWORD m_dwLastError = 0;
@@ -1499,6 +1641,8 @@ namespace LatencyTest
 		std::multiset<ULONGLONG> m_setReady;	// guarded by m_lock: ReadyThread times of the wake thread, not yet paired
 		std::deque<PendingWake> m_dqWakes;		// guarded by m_lock: wakes not yet paired
 		ULONGLONG m_nPreviousWake = 0;			// guarded by m_lock
+		ThreadActivity::Tracker m_tracker;		// guarded by m_lock
+		ULONGLONG m_nLastSeed = 0;				// guarded by m_lock: GetTickCount64 of the last SeedThreads
 
 		// consumer thread only
 		std::unordered_map<DWORD, DWORD> m_mapThreadToProcess;
