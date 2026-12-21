@@ -18,7 +18,7 @@
 // out timer granularity, which a due-time comparison would measure instead, and needs no change to the system timer.
 //
 // Thread activity (optional, Start's bThreadActivity): context switch, process and thread events feed ThreadActivity's
-// tracker, which counts each thread's time on each processor (ISR/DPC time on their own rows). Names come from the
+// tracker, which counts each thread's time on each processor (ISR/DPC time on their own rows, and per driver). Names come from the
 // events and a SystemProcessInformation list; no process or thread is opened for them.
 //
 // Nothing runs until Start(); Stop() ends the session and threads and keeps the results, so Start() resumes.
@@ -794,6 +794,14 @@ namespace LatencyTest
 			return m_tracker.Query(nProcessor, nSeconds, nMaxRows);
 		}
 
+		// the drivers that make up GetThreadActivity's ISR (bIsr) or DPC row, for the same processor and period, busiest
+		// first. A row's nModuleBase matches the nBase of a Snapshot module (0: no loaded driver).
+		std::vector<ThreadActivity::DriverRow> GetThreadActivityDrivers(const int nProcessor, const unsigned nSeconds, const bool bIsr)
+		{
+			SRWLockShared lock(m_lock);
+			return m_tracker.QueryDrivers(nProcessor, nSeconds, bIsr);
+		}
+
 		void GetSnapshot(Snapshot& snapshot)
 		{
 			if (m_bRunning)
@@ -1327,7 +1335,7 @@ namespace LatencyTest
 				ULONGLONG nElapsed = 0;
 				if (m_tracker.IsEnabled() && GetElapsed(nTime, nElapsed))
 				{
-					m_tracker.OnInterrupt(nProcessor, nElapsed, nTicks, bIsr);
+					m_tracker.OnInterrupt(nProcessor, nElapsed, nTicks, bIsr, bUnknown ? 0 : module.nBase);
 				}
 				AddSpike(m_vExecutionSpikes, nTicks, nTime, nProcessor, bIsr ? SpikeIsr : SpikeDpc, bUnknown ? nullptr : &module);
 				if (SecondBucket* pBucket = GetBucket(nTime))

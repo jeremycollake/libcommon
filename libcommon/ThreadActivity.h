@@ -15,6 +15,9 @@
 //
 // Thread to process: from thread start and rundown events and a seed list (SystemProcessInformation); nothing opens a
 // process or a thread.
+//
+// The ISR and DPC time is also kept per driver on each processor (QueryDrivers: what the two rows are made of). A driver
+// is known by its load address, which stays the same while it is loaded; LatencyTest turns it into a name.
 
 #include <windows.h>
 #include <string>
@@ -37,10 +40,19 @@ namespace ThreadActivity
 	// a processor's whole-recording totals keep at most this many threads: past it, the smaller half is added to "other"
 	// (thread churn in a recording left open for hours)
 	constexpr size_t MaxTotalsPerProcessor = 4096;
+	// a processor's ISR and DPC drivers (in the whole recording, and in each second): past this many, a new driver's time
+	// is added to the unknown driver's (drivers loaded and unloaded over and over)
+	constexpr size_t MaxDriversPerProcessor = 1024;
 
 	inline ULONGLONG MakeKey(const DWORD dwProcessId, const DWORD dwThreadId)
 	{
 		return (static_cast<ULONGLONG>(dwProcessId) << 32) | dwThreadId;
+	}
+
+	// a driver's key: its load address (page aligned, so bit 0 is free) with bit 0 set for its ISRs
+	inline ULONGLONG MakeDriverKey(const ULONGLONG nModuleBase, const bool bIsr)
+	{
+		return (nModuleBase & ~1ULL) | (bIsr ? 1ULL : 0ULL);
 	}
 
 	struct Totals
@@ -65,6 +77,20 @@ namespace ThreadActivity
 		std::vector<Row> vRows;			// busiest first
 		ULONGLONG nPeriodTicks = 0;		// the time the rows cover, per processor
 		size_t nProcessors = 0;			// processors covered (the share of a row is nTicks / (nPeriodTicks * nProcessors))
+	};
+
+	struct DriverTotals
+	{
+		ULONGLONG nTicks = 0;		// exclusive ISR or DPC time
+		ULONGLONG nCount = 0;		// ISRs or DPCs
+		ULONGLONG nMaxTicks = 0;	// the longest one
+	};
+
+	// one driver's ISRs or DPCs in a QueryDrivers period
+	struct DriverRow
+	{
+		ULONGLONG nModuleBase = 0;	// 0: no loaded driver (or past MaxDriversPerProcessor)
+		DriverTotals totals;
 	};
 
 	//
@@ -368,8 +394,9 @@ namespace ThreadActivity
 			m_nLatest = (std::max)(m_nLatest, nElapsed);
 		}
 
-		// an ISR or DPC that ended on nProcessor at nElapsed and ran for nTicks (its exclusive time)
-		void OnInterrupt(const USHORT nProcessor, const ULONGLONG nElapsed, const ULONGLONG nTicks, const bool bIsr)
+		// an ISR or DPC of the driver loaded at nModuleBase (0: unknown) that ended on nProcessor at nElapsed and ran for
+		// nTicks (its exclusive time)
+		void OnInterrupt(const USHORT nProcessor, const ULONGLONG nElapsed, const ULONGLONG nTicks, const bool bIsr, const ULONGLONG nModuleBase = 0)
 		{
 			if (!m_bEnabled)
 			{
@@ -380,11 +407,14 @@ namespace ThreadActivity
 			Totals& totals = cpu.mapTotals[nKey];
 			totals.nTicks += nTicks;
 			totals.nSwitches++;
+			const ULONGLONG nDriverKey = MakeDriverKey(nModuleBase, bIsr);
+			AddDriver(cpu.mapDrivers, nDriverKey, nTicks);
 			if (Second* pSecond = GetSecond(cpu, nElapsed))
 			{
 				Totals& second = pSecond->map[nKey];
 				second.nTicks += nTicks;
 				second.nSwitches++;
+				AddDriver(pSecond->mapDrivers, nDriverKey, nTicks);
 			}
 			if (cpu.bKnown)
 			{
@@ -404,14 +434,8 @@ namespace ThreadActivity
 				return result;
 			}
 			const ULONGLONG nEnd = m_nLatest;
-			ULONGLONG nFrom = m_nStart;
-			// the history is kept in whole seconds, so a period starts at the beginning of a second
-			ULONGLONG nFirstSecond = 0;
-			if (nSeconds && nEnd > static_cast<ULONGLONG>(nSeconds) * m_nFrequency)
-			{
-				nFirstSecond = (nEnd - static_cast<ULONGLONG>(nSeconds) * m_nFrequency) / m_nFrequency;
-				nFrom = (std::max)(nFrom, nFirstSecond * m_nFrequency);
-			}
+			ULONGLONG nFrom = 0, nFirstSecond = 0;
+			GetPeriod(nSeconds, nFrom, nFirstSecond);
 			result.nPeriodTicks = nEnd > nFrom ? nEnd - nFrom : 0;
 
 			std::unordered_map<ULONGLONG, Totals> mapSum;
@@ -519,11 +543,99 @@ namespace ThreadActivity
 			return result;
 		}
 
+		// the drivers whose ISRs (bIsr) or DPCs ran on one processor (or every processor with nProcessor < 0) over the
+		// same period as Query, busiest first: what Query's ISR or DPC row is made of
+		std::vector<DriverRow> QueryDrivers(const int nProcessor, const unsigned nSeconds, const bool bIsr) const
+		{
+			std::vector<DriverRow> vRows;
+			if (!m_bStarted)
+			{
+				return vRows;
+			}
+			ULONGLONG nFrom = 0, nFirstSecond = 0;
+			GetPeriod(nSeconds, nFrom, nFirstSecond);
+			std::unordered_map<ULONGLONG, DriverTotals> mapSum;
+			auto add = [&](const std::unordered_map<ULONGLONG, DriverTotals>& map)
+				{
+					for (const auto& entry : map)
+					{
+						if ((0 != (entry.first & 1)) == bIsr)
+						{
+							DriverTotals& sum = mapSum[entry.first];
+							sum.nTicks += entry.second.nTicks;
+							sum.nCount += entry.second.nCount;
+							sum.nMaxTicks = (std::max)(sum.nMaxTicks, entry.second.nMaxTicks);
+						}
+					}
+				};
+			for (size_t n = 0; n < m_vProcessors.size(); n++)
+			{
+				if (nProcessor >= 0 && n != static_cast<size_t>(nProcessor))
+				{
+					continue;
+				}
+				const Processor& cpu = m_vProcessors[n];
+				if (!nSeconds)
+				{
+					add(cpu.mapDrivers);
+				}
+				else
+				{
+					for (size_t nIndex = 0; nIndex < cpu.dqSeconds.size(); nIndex++)
+					{
+						if (cpu.nFirstSecond + nIndex >= nFirstSecond)
+						{
+							add(cpu.dqSeconds[nIndex].mapDrivers);
+						}
+					}
+				}
+			}
+			for (const auto& entry : mapSum)
+			{
+				DriverRow row;
+				row.nModuleBase = entry.first & ~1ULL;
+				row.totals = entry.second;
+				vRows.push_back(row);
+			}
+			std::sort(vRows.begin(), vRows.end(), [](const DriverRow& a, const DriverRow& b)
+				{
+					return a.totals.nTicks != b.totals.nTicks ? a.totals.nTicks > b.totals.nTicks : a.nModuleBase < b.nModuleBase;
+				});
+			return vRows;
+		}
+
 	private:
 		struct Second
 		{
 			std::unordered_map<ULONGLONG, Totals> map;
+			std::unordered_map<ULONGLONG, DriverTotals> mapDrivers;	// by MakeDriverKey
 		};
+
+		// the start of the last nSeconds of the recording (0: all of it), and the first history second in it. The history
+		// is kept in whole seconds, so a period starts at the beginning of a second.
+		void GetPeriod(const unsigned nSeconds, ULONGLONG& nFrom, ULONGLONG& nFirstSecond) const
+		{
+			const ULONGLONG nEnd = m_nLatest;
+			nFrom = m_nStart;
+			nFirstSecond = 0;
+			if (nSeconds && nEnd > static_cast<ULONGLONG>(nSeconds) * m_nFrequency)
+			{
+				nFirstSecond = (nEnd - static_cast<ULONGLONG>(nSeconds) * m_nFrequency) / m_nFrequency;
+				nFrom = (std::max)(nFrom, nFirstSecond * m_nFrequency);
+			}
+		}
+
+		static void AddDriver(std::unordered_map<ULONGLONG, DriverTotals>& map, ULONGLONG nDriverKey, const ULONGLONG nTicks)
+		{
+			if (map.size() >= MaxDriversPerProcessor && !map.count(nDriverKey))
+			{
+				nDriverKey &= 1;	// the unknown driver's key, ISR or DPC
+			}
+			DriverTotals& totals = map[nDriverKey];
+			totals.nTicks += nTicks;
+			totals.nCount++;
+			totals.nMaxTicks = (std::max)(totals.nMaxTicks, nTicks);
+		}
 
 		struct Processor
 		{
@@ -533,6 +645,7 @@ namespace ThreadActivity
 			ULONGLONG nSliceStart = 0;		// when it was switched in
 			ULONGLONG nSliceInterrupts = 0;	// ISR/DPC time on this processor since then
 			std::unordered_map<ULONGLONG, Totals> mapTotals;	// the whole recording
+			std::unordered_map<ULONGLONG, DriverTotals> mapDrivers;	// the whole recording's ISR/DPC time by MakeDriverKey
 			std::deque<Second> dqSeconds;	// the last SecondsKept seconds, oldest first
 			ULONGLONG nFirstSecond = 0;		// the second of dqSeconds.front()
 		};
