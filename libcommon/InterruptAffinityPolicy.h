@@ -1286,9 +1286,70 @@ namespace InterruptAffinityPolicy
 		return nProblem ? RestartFailed : RestartPending;
 	}
 
+	// One kind of settings (interrupt policy, RSS) in an apply or a restore. ApplyParts runs the parts together: all
+	// backups are saved before the first write, and one restart covers everything.
+	class SettingsPart
+	{
+	public:
+		virtual ~SettingsPart() {}
+		// reads the current values and works out the new ones; writes nothing to the device
+		virtual bool Prepare(LSTATUS& nError) = 0;
+		// whether the new values differ from the current ones (after Prepare)
+		virtual bool IsChanged() const = 0;
+		// whether values written earlier still wait for a restart
+		virtual bool IsWaiting() const { return false; }
+		// saves the original unless a backup exists already
+		virtual bool SaveBackup() = 0;
+		// drops the backup if this SaveBackup made it
+		virtual void DropNewBackup() = 0;
+		virtual bool Write(LSTATUS& nError) = 0;
+		// puts the values from before Write back exactly
+		virtual bool WritePrevious(LSTATUS& nError) = 0;
+		// after a restart in which the device did not start: puts back values it did start with. A part with values that were
+		// still waiting has to override this, because its previous values were never in use.
+		virtual bool WriteAfterFailedStart(LSTATUS& nError) { return !IsChanged() || WritePrevious(nError); }
+		// new values could not be taken back, and the device has not restarted with them
+		virtual void MarkWaiting() {}
+		// drops the backup if the original values are in place for good
+		virtual void Finish(ApplyStatus status) = 0;
+	protected:
+		// The backup is needed until the original values are in place for good: a device that does not start with them gets the
+		// changed values back, and one that did not start even after that is left for the user to restore.
+		static bool IsOriginalInPlace(ApplyStatus status, bool bNewIsOriginal, bool bPreviousIsOriginal)
+		{
+			switch (status)
+			{
+			case ApplyFailed:
+			case AppliedRollbackFailed: return false;
+			case AppliedRolledBack: return bPreviousIsOriginal;
+			default: return bNewIsOriginal;
+			}
+		}
+	};
+
 	namespace Detail
 	{
-		inline void RestartAndVerify(const std::wstring& strInstanceId, const RawSnapshot& previous, ApplyOutcome& outcome, RestartFunction pfnRestart)
+		// takes the new values back in every part, after a failed write or a failed start; tries them all, and returns the first error
+		inline bool UndoAll(const std::vector<SettingsPart*>& vParts, bool bAfterFailedStart, LSTATUS& nError)
+		{
+			bool bWritten = true;
+			for (SettingsPart* pPart : vParts)
+			{
+				LSTATUS nPartError = ERROR_SUCCESS;
+				if (!(bAfterFailedStart ? pPart->WriteAfterFailedStart(nPartError) : (!pPart->IsChanged() || pPart->WritePrevious(nPartError))))
+				{
+					pPart->MarkWaiting();
+					if (bWritten)
+					{
+						nError = nPartError;
+					}
+					bWritten = false;
+				}
+			}
+			return bWritten;
+		}
+
+		inline void RestartAndVerify(const std::wstring& strInstanceId, const std::vector<SettingsPart*>& vParts, ApplyOutcome& outcome, RestartFunction pfnRestart)
 		{
 			const RestartResult result = pfnRestart(strInstanceId, outcome.nProblem);
 			if (RestartFailed != result)
@@ -1297,8 +1358,8 @@ namespace InterruptAffinityPolicy
 				outcome.status = (RestartStarted == result) ? AppliedRestarted : AppliedRebootRequired;
 				return;
 			}
-			// failed to start (e.g. MSI turned on for a driver without MSI support): put the previous values back exactly
-			if (!SetSnapshot(strInstanceId, previous, &outcome.nError))
+			// failed to start (e.g. MSI turned on for a driver without MSI support): put values back that it started with
+			if (!UndoAll(vParts, true, outcome.nError))
 			{
 				outcome.status = AppliedRollbackFailed;
 				return;
@@ -1306,119 +1367,162 @@ namespace InterruptAffinityPolicy
 			ULONG nProblemAfterRollback = 0;
 			outcome.status = (RestartStarted == pfnRestart(strInstanceId, nProblemAfterRollback)) ? AppliedRolledBack : AppliedRollbackFailed;
 		}
-
-		// The backup is needed until the original values are in place for good: a device that does not start with them gets the
-		// changed values back, and one that did not start even after that is left for the user to restore.
-		inline void DropBackupIfOriginal(BackupStore& store, const std::wstring& strInstanceId, const ApplyOutcome& outcome, bool bWroteOriginal, bool bPreviousIsOriginal)
-		{
-			const bool bOriginalInPlace = (AppliedRolledBack == outcome.status) ? bPreviousIsOriginal : (AppliedRollbackFailed != outcome.status && bWroteOriginal);
-			if (bOriginalInPlace)
-			{
-				store.Remove(strInstanceId);
-			}
-		}
 	}
 
-	// writes new settings for a device, first saving its exact original values unless a backup already exists (the
-	// first change keeps the true original). If the new settings mean the same as the original, the original is written
-	// back byte for byte (removing subkeys the change created) and the backup is dropped once the device has started with
-	// it or waits for a reboot. bRestart restarts the device to apply them; only pass it when AssessRestart says the device
-	// is safe to restart. pfnRestart: tests pass their own.
-	inline ApplyOutcome Apply(BackupStore& store, const std::wstring& strInstanceId, const Settings& updated, bool bRestart, RestartFunction pfnRestart = RestartAndWait)
+	// applies the parts together: if one can't be written, the others are put back too. bRestart restarts the device once, also
+	// when nothing changes now but an earlier change still waits; only pass it when AssessRestart says the device is safe to
+	// restart. pfnRestart: tests pass their own.
+	inline ApplyOutcome ApplyParts(const std::vector<SettingsPart*>& vParts, const std::wstring& strInstanceId, bool bRestart, RestartFunction pfnRestart = RestartAndWait)
 	{
 		ApplyOutcome outcome;
-		RawSnapshot previous;
-		if (!GetSnapshot(strInstanceId, previous))
+		bool bChanged = false;
+		bool bWaiting = false;
+		for (SettingsPart* pPart : vParts)
 		{
-			outcome.nError = ERROR_NOT_FOUND;
-			return outcome;
-		}
-		const Settings previousSettings = SettingsFromSnapshot(previous);
-		RawSnapshot original;
-		bool bNewBackup = false;
-		if (!store.Load(strInstanceId, original))
-		{
-			if (updated == previousSettings)
+			if (!pPart->Prepare(outcome.nError))
 			{
-				outcome.status = AppliedUnchanged;
 				return outcome;
 			}
-			original = previous;
-			if (!store.Save(strInstanceId, original))
+			bChanged |= pPart->IsChanged();
+			bWaiting |= pPart->IsWaiting();
+		}
+		for (SettingsPart* pPart : vParts)
+		{
+			if (pPart->IsChanged() && !pPart->SaveBackup())
 			{
+				for (SettingsPart* pSaved : vParts)
+				{
+					pSaved->DropNewBackup();
+				}
 				outcome.nError = ERROR_WRITE_FAULT;
 				return outcome;
 			}
-			bNewBackup = true;
 		}
-		const bool bBackToOriginal = (updated == SettingsFromSnapshot(original));
-		if (bBackToOriginal ? (previous == original) : (updated == previousSettings))
+		for (SettingsPart* pPart : vParts)
 		{
-			if (bBackToOriginal)
+			if (pPart->IsChanged() && !pPart->Write(outcome.nError))
 			{
-				store.Remove(strInstanceId);
+				// a new backup is dropped only once the values are back
+				LSTATUS nUndoError = ERROR_SUCCESS;
+				if (Detail::UndoAll(vParts, false, nUndoError))
+				{
+					for (SettingsPart* pSaved : vParts)
+					{
+						pSaved->DropNewBackup();
+					}
+				}
+				return outcome;
 			}
-			outcome.status = AppliedUnchanged;
-			return outcome;
 		}
-		const bool bWritten = bBackToOriginal ? SetSnapshot(strInstanceId, original, &outcome.nError) : SetSettings(strInstanceId, updated, &outcome.nError);
-		if (!bWritten)
+		if (bRestart && (bChanged || bWaiting))
 		{
-			SetSnapshot(strInstanceId, previous);
-			if (bNewBackup)
-			{
-				store.Remove(strInstanceId);
-			}
-			return outcome;
-		}
-		if (bRestart)
-		{
-			Detail::RestartAndVerify(strInstanceId, previous, outcome, pfnRestart);
+			Detail::RestartAndVerify(strInstanceId, vParts, outcome, pfnRestart);
 		}
 		else
 		{
-			outcome.status = AppliedRebootRequired;
+			outcome.status = bChanged ? AppliedRebootRequired : AppliedUnchanged;
 		}
-		Detail::DropBackupIfOriginal(store, strInstanceId, outcome, bBackToOriginal, previous == original);
+		for (SettingsPart* pPart : vParts)
+		{
+			pPart->Finish(outcome.status);
+		}
 		return outcome;
+	}
+
+	// The interrupt policy and MSI values. With pUpdated, writes those settings: if they mean the same as the saved original,
+	// the original is written back byte for byte (removing subkeys the change created). Without it, restores the original.
+	class InterruptPart : public SettingsPart
+	{
+		BackupStore& m_store;
+		const std::wstring m_strInstanceId;
+		const bool m_bRestore;
+		const Settings m_updated;
+		RawSnapshot m_previous;
+		RawSnapshot m_original;
+		bool m_bHasBackup = false;
+		bool m_bNewBackup = false;
+		bool m_bWriteOriginal = false;
+		bool m_bChanged = false;
+	public:
+		InterruptPart(BackupStore& store, const std::wstring& strInstanceId, const Settings* pUpdated)
+			: m_store(store), m_strInstanceId(strInstanceId), m_bRestore(!pUpdated), m_updated(pUpdated ? *pUpdated : Settings()) {}
+
+		bool Prepare(LSTATUS& nError) override
+		{
+			m_bHasBackup = m_store.Load(m_strInstanceId, m_original);
+			if (m_bRestore && !m_bHasBackup)
+			{
+				nError = ERROR_NOT_FOUND;
+				return false;
+			}
+			if (!GetSnapshot(m_strInstanceId, m_previous))
+			{
+				if (m_bRestore)
+				{
+					// device is gone from the system; nothing to restore
+					m_store.Remove(m_strInstanceId);
+				}
+				nError = ERROR_NOT_FOUND;
+				return false;
+			}
+			if (!m_bHasBackup)
+			{
+				m_original = m_previous;
+			}
+			m_bWriteOriginal = m_bRestore || m_updated == SettingsFromSnapshot(m_original);
+			m_bChanged = m_bWriteOriginal ? (m_previous != m_original) : (m_updated != SettingsFromSnapshot(m_previous));
+			return true;
+		}
+		bool IsChanged() const override { return m_bChanged; }
+		bool SaveBackup() override
+		{
+			if (!m_bHasBackup)
+			{
+				m_bNewBackup = m_store.Save(m_strInstanceId, m_original);
+				return m_bNewBackup;
+			}
+			return true;
+		}
+		void DropNewBackup() override
+		{
+			if (m_bNewBackup)
+			{
+				m_store.Remove(m_strInstanceId);
+				m_bNewBackup = false;
+			}
+		}
+		bool Write(LSTATUS& nError) override
+		{
+			return m_bWriteOriginal ? SetSnapshot(m_strInstanceId, m_original, &nError) : SetSettings(m_strInstanceId, m_updated, &nError);
+		}
+		bool WritePrevious(LSTATUS& nError) override
+		{
+			// nothing to do if the write changed nothing, e.g. because access was denied
+			RawSnapshot current;
+			return (GetSnapshot(m_strInstanceId, current) && current == m_previous) || SetSnapshot(m_strInstanceId, m_previous, &nError);
+		}
+		void Finish(ApplyStatus status) override
+		{
+			if (IsOriginalInPlace(status, m_bWriteOriginal, m_previous == m_original))
+			{
+				m_store.Remove(m_strInstanceId);
+			}
+		}
+	};
+
+	// writes new settings for a device, first saving its exact original values unless a backup already exists (the
+	// first change keeps the true original); see InterruptPart and ApplyParts
+	inline ApplyOutcome Apply(BackupStore& store, const std::wstring& strInstanceId, const Settings& updated, bool bRestart, RestartFunction pfnRestart = RestartAndWait)
+	{
+		InterruptPart part(store, strInstanceId, &updated);
+		return ApplyParts({ &part }, strInstanceId, bRestart, pfnRestart);
 	}
 
 	// writes the saved original values back exactly, and drops the backup unless the device does not start with them
 	inline ApplyOutcome Restore(BackupStore& store, const std::wstring& strInstanceId, bool bRestart, RestartFunction pfnRestart = RestartAndWait)
 	{
-		ApplyOutcome outcome;
-		RawSnapshot original;
-		RawSnapshot previous;
-		if (!store.Load(strInstanceId, original))
-		{
-			outcome.nError = ERROR_NOT_FOUND;
-			return outcome;
-		}
-		if (!GetSnapshot(strInstanceId, previous))
-		{
-			// device is gone from the system; nothing to restore
-			store.Remove(strInstanceId);
-			outcome.nError = ERROR_NOT_FOUND;
-			return outcome;
-		}
-		if (!SetSnapshot(strInstanceId, original, &outcome.nError))
-		{
-			return outcome;
-		}
-		if (previous == original)
-		{
-			outcome.status = AppliedUnchanged;
-		}
-		else if (bRestart)
-		{
-			Detail::RestartAndVerify(strInstanceId, previous, outcome, pfnRestart);
-		}
-		else
-		{
-			outcome.status = AppliedRebootRequired;
-		}
-		Detail::DropBackupIfOriginal(store, strInstanceId, outcome, true, previous == original);
-		return outcome;
+		InterruptPart part(store, strInstanceId, nullptr);
+		return ApplyParts({ &part }, strInstanceId, bRestart, pfnRestart);
 	}
 
 	// restores every device with a backup without restarting any (for uninstall and Reset Configuration);
