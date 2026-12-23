@@ -1263,25 +1263,38 @@ namespace InterruptAffinityPolicy
 		ULONG nProblem = 0;		// CM problem code when the device failed to start
 	};
 
+	enum RestartResult
+	{
+		RestartStarted,		// restarted, and the device started
+		RestartPending,		// not restarted, setup asked for a reboot, or still starting without a problem code
+		RestartFailed,		// restarted, and the device did not start (nProblem has the CM problem code)
+	};
+	typedef RestartResult (*RestartFunction)(const std::wstring& strInstanceId, ULONG& nProblem);
+
+	inline RestartResult RestartAndWait(const std::wstring& strInstanceId, ULONG& nProblem)
+	{
+		nProblem = 0;
+		bool bRebootRequired = false;
+		if (!RestartDevice(strInstanceId, bRebootRequired) || bRebootRequired)
+		{
+			return RestartPending;
+		}
+		if (WaitForDeviceStart(strInstanceId, nProblem))
+		{
+			return RestartStarted;
+		}
+		return nProblem ? RestartFailed : RestartPending;
+	}
+
 	namespace Detail
 	{
-		inline void RestartAndVerify(const std::wstring& strInstanceId, const RawSnapshot& previous, ApplyOutcome& outcome)
+		inline void RestartAndVerify(const std::wstring& strInstanceId, const RawSnapshot& previous, ApplyOutcome& outcome, RestartFunction pfnRestart)
 		{
-			bool bRebootRequired = false;
-			if (!RestartDevice(strInstanceId, bRebootRequired) || bRebootRequired)
+			const RestartResult result = pfnRestart(strInstanceId, outcome.nProblem);
+			if (RestartFailed != result)
 			{
-				outcome.status = AppliedRebootRequired;
-				return;
-			}
-			if (WaitForDeviceStart(strInstanceId, outcome.nProblem))
-			{
-				outcome.status = AppliedRestarted;
-				return;
-			}
-			if (!outcome.nProblem)
-			{
-				// still starting without a problem code; don't undo the change, a reboot settles it either way
-				outcome.status = AppliedRebootRequired;
+				// pending: don't undo the change, a reboot settles it either way
+				outcome.status = (RestartStarted == result) ? AppliedRestarted : AppliedRebootRequired;
 				return;
 			}
 			// failed to start (e.g. MSI turned on for a driver without MSI support): put the previous values back exactly
@@ -1291,16 +1304,27 @@ namespace InterruptAffinityPolicy
 				return;
 			}
 			ULONG nProblemAfterRollback = 0;
-			outcome.status = (RestartDevice(strInstanceId, bRebootRequired) && !bRebootRequired && WaitForDeviceStart(strInstanceId, nProblemAfterRollback))
-				? AppliedRolledBack : AppliedRollbackFailed;
+			outcome.status = (RestartStarted == pfnRestart(strInstanceId, nProblemAfterRollback)) ? AppliedRolledBack : AppliedRollbackFailed;
+		}
+
+		// The backup is needed until the original values are in place for good: a device that does not start with them gets the
+		// changed values back, and one that did not start even after that is left for the user to restore.
+		inline void DropBackupIfOriginal(BackupStore& store, const std::wstring& strInstanceId, const ApplyOutcome& outcome, bool bWroteOriginal, bool bPreviousIsOriginal)
+		{
+			const bool bOriginalInPlace = (AppliedRolledBack == outcome.status) ? bPreviousIsOriginal : (AppliedRollbackFailed != outcome.status && bWroteOriginal);
+			if (bOriginalInPlace)
+			{
+				store.Remove(strInstanceId);
+			}
 		}
 	}
 
 	// writes new settings for a device, first saving its exact original values unless a backup already exists (the
 	// first change keeps the true original). If the new settings mean the same as the original, the original is written
-	// back byte for byte (removing subkeys the change created) and the backup is dropped. bRestart restarts the device
-	// to apply them; only pass it when AssessRestart says the device is safe to restart.
-	inline ApplyOutcome Apply(BackupStore& store, const std::wstring& strInstanceId, const Settings& updated, bool bRestart)
+	// back byte for byte (removing subkeys the change created) and the backup is dropped once the device has started with
+	// it or waits for a reboot. bRestart restarts the device to apply them; only pass it when AssessRestart says the device
+	// is safe to restart. pfnRestart: tests pass their own.
+	inline ApplyOutcome Apply(BackupStore& store, const std::wstring& strInstanceId, const Settings& updated, bool bRestart, RestartFunction pfnRestart = RestartAndWait)
 	{
 		ApplyOutcome outcome;
 		RawSnapshot previous;
@@ -1347,21 +1371,20 @@ namespace InterruptAffinityPolicy
 			}
 			return outcome;
 		}
-		if (bBackToOriginal)
+		if (bRestart)
 		{
-			store.Remove(strInstanceId);
+			Detail::RestartAndVerify(strInstanceId, previous, outcome, pfnRestart);
 		}
-		if (!bRestart)
+		else
 		{
 			outcome.status = AppliedRebootRequired;
-			return outcome;
 		}
-		Detail::RestartAndVerify(strInstanceId, previous, outcome);
+		Detail::DropBackupIfOriginal(store, strInstanceId, outcome, bBackToOriginal, previous == original);
 		return outcome;
 	}
 
-	// writes the saved original values back exactly and drops the backup
-	inline ApplyOutcome Restore(BackupStore& store, const std::wstring& strInstanceId, bool bRestart)
+	// writes the saved original values back exactly, and drops the backup unless the device does not start with them
+	inline ApplyOutcome Restore(BackupStore& store, const std::wstring& strInstanceId, bool bRestart, RestartFunction pfnRestart = RestartAndWait)
 	{
 		ApplyOutcome outcome;
 		RawSnapshot original;
@@ -1382,18 +1405,19 @@ namespace InterruptAffinityPolicy
 		{
 			return outcome;
 		}
-		store.Remove(strInstanceId);
 		if (previous == original)
 		{
 			outcome.status = AppliedUnchanged;
-			return outcome;
 		}
-		if (!bRestart)
+		else if (bRestart)
+		{
+			Detail::RestartAndVerify(strInstanceId, previous, outcome, pfnRestart);
+		}
+		else
 		{
 			outcome.status = AppliedRebootRequired;
-			return outcome;
 		}
-		Detail::RestartAndVerify(strInstanceId, previous, outcome);
+		Detail::DropBackupIfOriginal(store, strInstanceId, outcome, true, previous == original);
 		return outcome;
 	}
 
