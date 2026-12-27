@@ -225,92 +225,51 @@ void AppendCharacterIfMissing(ATL::CString& csStr, const WCHAR wChar)
 	}
 }
 
-bool wildcmpEx(const TCHAR* wild, const TCHAR* str)
+// '*' stands for any number of characters, also none, and '?' for exactly one
+template <class Equal>
+static bool WildcardCompare(const TCHAR* wild, const TCHAR* str, const Equal equal)
 {
-	int slen = (int)_tcslen(str);
-	int wlen = (int)_tcslen(wild);
-
-	// MUST exist
-	int reqLen = 0;
-	for (int i = 0; i < wlen; ++i)
+	const TCHAR* afterStar = nullptr;	// in wild
+	const TCHAR* retry = nullptr;		// where in str the part after the last '*' was tried
+	while (*str)
 	{
-		if (wild[i] != _T('*'))
+		if (*wild == _T('*'))
 		{
-			++reqLen;
+			afterStar = ++wild;
+			retry = str;
 		}
-	}
-
-	if (slen < reqLen)
-	{
-		return false;
-	}
-
-	// length is okay; now we do the comparing
-	int w = 0, s = 0;
-
-	for (; s < slen && w < wlen; ++s, ++w) {
-
-		// if we hit a '?' just go to the next char in both `str` and `wild`
-		if (wild[w] == _T('?'))
+		else if (*wild && (*wild == _T('?') || equal(*wild, *str)))
 		{
-			continue;
+			++wild;
+			++str;
 		}
-
-		// we hit an unlimited wildcard
-		else if (wild[w] == _T('*')) {
-			// if it's the last char in the string, we're done
-			if ((w + 1) == wlen)
-				return true;
-
-			bool ret = true;
-
-			// for each remaining character in `wild`
-			while (++w < wlen && ret)
-			{
-				// for each remaining character in `str`
-				int i;
-				for (i = 0; i < (slen - s); ++i)
-				{
-					// looking to match next character after wildcard
-					// failure occurs here.. if it does NOT match, then it will incorrectly return true
-					if (str[s + i] == wild[w])
-					{
-						ret = wildcmpEx(wild + w, str + s + i);
-						// if successful, we're done
-						if (ret)
-						{
-							return true;
-						}
-					}
-				}
-				// my critical fix to this code
-				if (i >= (slen - s))
-				{
-					return false;
-				}
-			}
-			return ret;
-		}
-		else   if ((wild[w] == str[s]))
+		else if (afterStar)
 		{
-			continue;
+			// let the last '*' take one more character
+			wild = afterStar;
+			str = ++retry;
 		}
 		else
 		{
 			return false;
 		}
 	}
-
-	return s >= slen ? true : false;
+	while (*wild == _T('*'))
+	{
+		++wild;
+	}
+	return !*wild;
 }
 
+bool wildcmpEx(const TCHAR* wild, const TCHAR* str)
+{
+	return WildcardCompare(wild, str, [](const TCHAR a, const TCHAR b) { return a == b; });
+}
 
 bool wildicmpEx(const TCHAR* wild, const TCHAR* str)
 {
 	_ASSERT(str);
-	int slen = (int)_tcslen(str);
-	int wlen = (int)_tcslen(wild);
-	if (!slen || !wlen) return false;
+	if (!*str || !*wild) return false;
 
 	// if inverse operator, return inverted wildcard
 	if (wild[0] == '~' || wild[0] == '!')
@@ -318,82 +277,7 @@ bool wildicmpEx(const TCHAR* wild, const TCHAR* str)
 		return !wildicmpEx(wild + 1, str);
 	}
 
-
-	// MUST exist
-	int reqLen = 0;
-	for (int i = 0; i < wlen; ++i)
-	{
-		if (wild[i] != _T('*'))
-		{
-			++reqLen;
-		}
-	}
-
-	if (slen < reqLen)
-	{
-		return false;
-	}
-
-	// length is okay; now we do the comparing
-	int w = 0, s = 0;
-
-	for (; s < slen && w < wlen; ++s, ++w) {
-
-		// if we hit a '?' just go to the next char in both `str` and `wild`
-		if (wild[w] == _T('?'))
-		{
-			continue;
-		}
-
-		// we hit an unlimited wildcard
-		else if (wild[w] == _T('*')) {
-			// if it's the last char in the string, we're done
-			if ((w + 1) == wlen)
-				return true;
-
-			bool ret = true;
-
-			// for each remaining character in `wild`
-			while (++w < wlen && ret)
-			{
-				// for each remaining character in `str`
-				int i;
-				for (i = 0; i < (slen - s); ++i)
-				{
-					// if same as the next after wildcard
-					if ((str[s + i] == wild[w])
-						|| (tolower(wild[w]) == tolower(str[s + i])))
-					{
-						// compare from these points on
-						ret = wildicmpEx(wild + w, str + s + i);
-						// if successful, we're done
-						if (ret)
-						{
-							return true;
-						}
-					}
-				}
-				// my critical fix to this code
-				if (i >= (slen - s))
-				{
-					return false;
-				}
-			}
-			return ret;
-		}
-		else   if ((wild[w] == str[s])
-			// or if not wildcard (or other special char) and we compare lowercase forms
-			|| (tolower(wild[w]) == tolower(str[s])))
-		{
-			continue;
-		}
-		else
-		{
-			return false;
-		}
-	}
-
-	return s >= slen ? true : false;
+	return WildcardCompare(wild, str, [](const TCHAR a, const TCHAR b) { return a == b || tolower(a) == tolower(b); });
 }
 
 // source: https://stackoverflow.com/a/8196291/191514
